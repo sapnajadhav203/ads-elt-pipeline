@@ -1,0 +1,21 @@
+# Auth uses Application Default Credentials:
+#   local : gcloud auth application-default login
+#   CI    : google-github-actions/auth exports GOOGLE_APPLICATION_CREDENTIALS
+ads_elt:
+  target: "{{ env_var('DBT_TARGET', 'dev') }}"
+  outputs:
+    dev: &base
+      type: bigquery
+      method: oauth
+      project: "{{ env_var('GCP_PROJECT_ID') }}"
+      dataset: "{{ env_var('DBT_DEV_SCHEMA', 'dbt_dev') }}"   # dev datasets: dbt_dev_staging / dbt_dev_analytics
+      location: "{{ env_var('BQ_LOCATION', 'US') }}"
+      threads: 4
+      priority: interactive
+      job_execution_timeout_seconds: 600
+    ci:
+      <<: *base
+      dataset: "{{ env_var('DBT_DEV_SCHEMA', 'ci') }}"
+    prod:
+      <<: *base
+      dataset: analytics

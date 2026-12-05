@@ -1,0 +1,50 @@
+version: 2
+
+models:
+  - name: fct_ad_performance_daily
+    description: "Grain: platform x ad x day. Incremental (merge) with a rolling look-back window."
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns: [platform, account_id, ad_id, report_date]
+      - dbt_utils.expression_is_true:
+          expression: "clicks <= impressions"
+    columns:
+      - name: ad_performance_key
+        tests: [unique, not_null]
+      - name: platform
+        tests:
+          - not_null
+          - accepted_values:
+              values: ["google_ads", "tiktok", "pinterest"]
+      - name: report_date
+        tests: [not_null]
+      - name: spend
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+      - name: ctr
+        description: clicks / impressions
+
+  - name: dim_campaign
+    description: One row per platform x campaign with lifecycle stats.
+    columns:
+      - name: campaign_key
+        tests: [unique, not_null]
+
+  - name: dim_date
+    columns:
+      - name: date_day
+        tests: [unique, not_null]
+
+  - name: mart_platform_comparison_weekly
+    description: Weekly platform comparison (spend, CTR, CPC, CPA, WoW change, spend share).
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns: [week_start, platform]
+
+  - name: mart_campaign_leaderboard_30d
+    description: Campaign ranking over the trailing 30 days.
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns: [platform, campaign_id]

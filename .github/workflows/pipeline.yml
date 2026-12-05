@@ -1,0 +1,126 @@
+name: Daily ads ELT pipeline
+
+on:
+  schedule:
+    - cron: "0 3 * * *"          # 03:00 UTC daily
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Source to ingest"
+        type: choice
+        default: all
+        options: [all, google_ads, tiktok, pinterest]
+      mode:
+        description: "auto = real API if secrets exist, else synthetic"
+        type: choice
+        default: auto
+        options: [auto, synthetic, api]
+      backfill_start:
+        description: "Optional backfill start (YYYY-MM-DD)"
+        required: false
+      backfill_end:
+        description: "Optional backfill end (YYYY-MM-DD)"
+        required: false
+      full_refresh:
+        description: "dbt --full-refresh (rebuild incremental models)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ads-elt-pipeline
+  cancel-in-progress: false
+
+env:
+  GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  BQ_LOCATION: ${{ vars.BQ_LOCATION || 'US' }}
+  BQ_RAW_DATASET: raw_ads
+  DBT_TARGET: prod
+  # Optional real-API credentials. Leave unset to use the synthetic generator.
+  TIKTOK_ACCESS_TOKEN: ${{ secrets.TIKTOK_ACCESS_TOKEN }}
+  TIKTOK_ADVERTISER_ID: ${{ secrets.TIKTOK_ADVERTISER_ID }}
+  PINTEREST_ACCESS_TOKEN: ${{ secrets.PINTEREST_ACCESS_TOKEN }}
+  PINTEREST_AD_ACCOUNT_ID: ${{ secrets.PINTEREST_AD_ACCOUNT_ID }}
+  GOOGLE_ADS_DEVELOPER_TOKEN: ${{ secrets.GOOGLE_ADS_DEVELOPER_TOKEN }}
+  GOOGLE_ADS_CLIENT_ID: ${{ secrets.GOOGLE_ADS_CLIENT_ID }}
+  GOOGLE_ADS_CLIENT_SECRET: ${{ secrets.GOOGLE_ADS_CLIENT_SECRET }}
+  GOOGLE_ADS_REFRESH_TOKEN: ${{ secrets.GOOGLE_ADS_REFRESH_TOKEN }}
+  GOOGLE_ADS_CUSTOMER_ID: ${{ secrets.GOOGLE_ADS_CUSTOMER_ID }}
+  GOOGLE_ADS_LOGIN_CUSTOMER_ID: ${{ secrets.GOOGLE_ADS_LOGIN_CUSTOMER_ID }}
+
+jobs:
+  ingest:
+    name: 1. Ingest -> BigQuery raw
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements-real.txt
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Run extractors
+        run: |
+          SOURCE="${{ inputs.source || 'all' }}"
+          MODE="${{ inputs.mode || 'auto' }}"
+          if [ -n "${{ inputs.backfill_start }}" ] && [ -n "${{ inputs.backfill_end }}" ]; then
+            python -m ingestion.run --source "$SOURCE" --mode "$MODE" \
+              --start "${{ inputs.backfill_start }}" --end "${{ inputs.backfill_end }}"
+          else
+            # reload the last 3 days to pick up late-arriving conversions (idempotent)
+            python -m ingestion.run --source "$SOURCE" --mode "$MODE" --date yesterday --days 3
+          fi
+
+  transform:
+    name: 2. Transform + test (dbt)
+    needs: ingest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: dbt_project
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r ../requirements.txt
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - run: dbt deps --profiles-dir .
+
+      - name: Source freshness
+        run: dbt source freshness --profiles-dir .
+        continue-on-error: true   # surfaces stale sources as a warning without blocking
+
+      - name: dbt build (run + test)
+        run: |
+          FLAGS=""
+          if [ "${{ inputs.full_refresh }}" = "true" ]; then FLAGS="--full-refresh"; fi
+          dbt build --profiles-dir . $FLAGS
+
+      - name: Generate docs
+        run: dbt docs generate --profiles-dir .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dbt-artifacts
+          path: |
+            dbt_project/target/manifest.json
+            dbt_project/target/run_results.json
+            dbt_project/target/catalog.json
+            dbt_project/target/index.html
+          retention-days: 14

@@ -1,0 +1,3 @@
+# Only needed for the real Google Ads connector
+-r requirements.txt
+google-ads>=24.0

@@ -1,0 +1,17 @@
+version: 2
+
+sources:
+  - name: raw_ads
+    schema: "{{ env_var('BQ_RAW_DATASET', 'raw_ads') }}"
+    description: Partition-overwrite landing tables written by the Python ingestion layer.
+    loaded_at_field: _ingested_at
+    freshness:
+      warn_after: {count: 36, period: hour}
+      error_after: {count: 72, period: hour}
+    tables:
+      - name: raw_google_ads_ad_insights
+        description: Google Ads ad-level daily metrics (cost in micros).
+      - name: raw_tiktok_ad_insights
+        description: TikTok Marketing API ad-level daily report (all metrics are strings).
+      - name: raw_pinterest_ad_insights
+        description: Pinterest Ads ad-level daily analytics (spend in micro-dollars).
