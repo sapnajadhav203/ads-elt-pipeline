@@ -3,39 +3,44 @@ version: 2
 models:
   - name: stg_google_ads_ad_insights
     description: Google Ads daily ad metrics harmonised to the common ad-performance schema.
-    tests:
+    data_tests:
       - dbt_utils.unique_combination_of_columns:
-          combination_of_columns: [account_id, ad_id, report_date]
+          arguments:
+            combination_of_columns: [account_id, ad_id, report_date]
     columns: &common_staging_columns
       - name: platform
-        tests: [not_null]
+        data_tests: [not_null]
       - name: ad_id
-        tests: [not_null]
+        data_tests: [not_null]
       - name: campaign_id
-        tests: [not_null]
+        data_tests: [not_null]
       - name: report_date
-        tests: [not_null]
+        data_tests: [not_null]
       - name: currency
-        tests:
+        data_tests:
           - accepted_values:
-              values: ["USD"]
+              arguments:
+                values: ["USD"]
               config:
                 severity: warn   # non-USD data needs an FX conversion step before aggregation
       - name: spend
-        tests:
+        data_tests:
           - dbt_utils.expression_is_true:
-              expression: ">= 0"
+              arguments:
+                expression: ">= 0"
 
   - name: stg_tiktok_ad_insights
     description: TikTok daily ad metrics harmonised to the common ad-performance schema.
-    tests:
+    data_tests:
       - dbt_utils.unique_combination_of_columns:
-          combination_of_columns: [account_id, ad_id, report_date]
+          arguments:
+            combination_of_columns: [account_id, ad_id, report_date]
     columns: *common_staging_columns
 
   - name: stg_pinterest_ad_insights
     description: Pinterest daily ad metrics harmonised to the common ad-performance schema.
-    tests:
+    data_tests:
       - dbt_utils.unique_combination_of_columns:
-          combination_of_columns: [account_id, ad_id, report_date]
+          arguments:
+            combination_of_columns: [account_id, ad_id, report_date]
     columns: *common_staging_columns
