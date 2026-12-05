@@ -13,7 +13,7 @@ gcloud services enable bigquery.googleapis.com
 
 # Service account used by GitHub Actions
 gcloud iam service-accounts create "$SA_NAME" --display-name="Ads ELT runner" || true
-for role in roles/bigquery.dataEditor roles/bigquery.jobUser; do
+for role in roles/bigquery.dataEditor roles/bigquery.jobUser roles/bigquery.readSessionUser; do
   gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="serviceAccount:${SA_EMAIL}" --role="$role" --condition=None >/dev/null
 done
