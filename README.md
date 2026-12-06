@@ -1,13 +1,44 @@
+<div align="center">
+
 # Multi-Platform Ads ELT Pipeline
 
-Python → BigQuery (raw) → dbt (staging → analytics), orchestrated with GitHub Actions.
+**Google Ads · TikTok · Pinterest → BigQuery → dbt → Looker Studio**, orchestrated with GitHub Actions
 
-Pulls daily ad performance from **Google Ads, TikTok and Pinterest**, lands it untouched in BigQuery,
-then harmonises three different API shapes into one cross-platform model with tests, docs and lineage.
+[![Daily pipeline](https://github.com/sapnajadhav203/ads-elt-pipeline/actions/workflows/pipeline.yml/badge.svg)](https://github.com/sapnajadhav203/ads-elt-pipeline/actions/workflows/pipeline.yml)
+[![CI](https://github.com/sapnajadhav203/ads-elt-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/sapnajadhav203/ads-elt-pipeline/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)
+![BigQuery](https://img.shields.io/badge/BigQuery-4285F4?logo=googlebigquery&logoColor=white)
+![dbt](https://img.shields.io/badge/dbt-BigQuery-FF694B?logo=dbt&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/orchestration-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)
 
-> Every connector has a deterministic **synthetic mode** that emits each platform's *native* raw shape
-> (different names, units and types). The repo runs end to end with zero ad accounts, and you can switch
-> any platform to its real API just by adding credentials.
+[Architecture](#architecture) · [Dashboard](#dashboard) · [Data model](#data-model) · [Quick start](#quick-start) · [Design decisions](#design-decisions) · [CI](#continuous-integration) · [Troubleshooting](#troubleshooting)
+
+</div>
+
+---
+
+## Overview
+
+Marketing teams run ads on several platforms, and each platform reports performance differently: different
+field names, units, data types and date formats. This project ingests daily ad-level performance from three
+platforms, lands it untouched in BigQuery, and uses dbt to turn it into one tested, documented,
+cross-platform model that answers questions like *"which platform gives the cheapest conversion this week?"*
+
+**What it demonstrates**
+
+- Incremental, idempotent API ingestion with retries, pagination and lineage metadata
+- A layered warehouse design: raw → staging → analytics (facts, dimensions, marts)
+- Harmonising three different API schemas (micros vs. units, string metrics, different date formats)
+- Data quality testing, source freshness checks and generated documentation
+- CI/CD for data: lint, unit tests, and dbt builds in throwaway datasets for every pull request
+- Scheduled, scripted orchestration with no servers to manage
+
+> **About the data.** The deployed pipeline runs on **synthetic data**. Ad platform APIs require business
+> verification and accounts with live spend, so a deterministic generator emits each platform's *native* raw
+> shape (different field names, units and types). The Google Ads, TikTok and Pinterest connectors are
+> implemented from each platform's API documentation and covered by mocked unit tests, but they have **not
+> been run against live accounts**. Everything downstream of the raw tables (staging, tests, marts, CI) is
+> exercised end to end.
 
 ## Architecture
 
@@ -19,97 +50,175 @@ flowchart LR
       P[Pinterest API v5]
       S[(Synthetic generator)]
     end
-    G & T & P -.fallback.-> S
-    G & T & P --> E[Python extractors<br/>retry + pagination]
+    G & T & P -.fallback when no credentials.-> S
+    G & T & P --> E[Python extractors<br/>retry · pagination · metadata]
     S --> E
-    E -->|load jobs<br/>partition overwrite| R[(BigQuery<br/>raw_ads)]
+    E -->|BigQuery load jobs<br/>partition overwrite| R[(raw_ads)]
     R --> ST[(staging<br/>stg_* tables)]
     ST --> I[int_ad_performance_unioned]
     I --> F[(analytics<br/>fct_ad_performance_daily)]
+    I --> D[dim_campaign]
     F --> M1[mart_platform_comparison_weekly]
     F --> M2[mart_campaign_leaderboard_30d]
-    I --> D1[dim_campaign]
-    F --> BI[Looker Studio]
+    F & M1 & M2 --> BI[Looker Studio]
     GH[GitHub Actions<br/>daily cron] -. orchestrates .-> E
     GH -. dbt build + test .-> ST
 ```
 
-| Layer | Dataset | Objects | Purpose |
+| Layer | BigQuery dataset | Objects | Purpose |
 |---|---|---|---|
-| Raw | `raw_ads` | `raw_google_ads_ad_insights`, `raw_tiktok_ad_insights`, `raw_pinterest_ad_insights` | As received from each API, plus `_report_date`, `_source`, `_batch_id`, `_ingested_at`. Partitioned by day. |
-| Staging | `staging` | `stg_*` (tables), `int_ad_performance_unioned` (view) | Rename, cast, convert units (micros → currency), dedupe to latest batch, one common schema. |
-| Analytics | `analytics` | `fct_ad_performance_daily`, `dim_campaign`, `dim_date`, `mart_platform_comparison_weekly`, `mart_campaign_leaderboard_30d` | Incremental fact (ad x day) + dims + dashboard-ready marts. |
+| Raw | `raw_ads` | `raw_google_ads_ad_insights`, `raw_tiktok_ad_insights`, `raw_pinterest_ad_insights` | Data as received from each API, plus `_report_date`, `_source`, `_batch_id`, `_ingested_at`. Partitioned by day. |
+| Staging | `staging` | `stg_*` tables, `int_ad_performance_unioned` view | Rename, cast, convert units, dedupe to the latest batch, one common schema. |
+| Analytics | `analytics` | `fct_ad_performance_daily`, `dim_campaign`, `dim_date`, `mart_platform_comparison_weekly`, `mart_campaign_leaderboard_30d` | Incremental fact table, dimensions and dashboard-ready marts. |
 
-## Design decisions (talking points)
+## Dashboard
 
-- **Idempotent loads.** Each run writes to a partition decorator (`table$YYYYMMDD`) with `WRITE_TRUNCATE`, so a re-run replaces that day instead of duplicating it. Backfills are the same command with a date range.
-- **Load jobs, not streaming inserts.** Free in the BigQuery sandbox/free tier and the cheaper pattern for batch data.
-- **Late-arriving conversions.** The daily job reloads the last 3 days; the incremental fact re-processes a rolling `lookback_days` (default 7) window via `MERGE` on a surrogate key.
-- **Raw stays raw.** TikTok metrics stay strings and Google cost stays in micros in `raw_ads`. All casting and unit conversion happens in dbt, where it is tested and versioned.
-- **Defensive dedupe.** Staging keeps only the newest `_ingested_at` row per natural key.
-- **Schema drift.** Raw loads use `ALLOW_FIELD_ADDITION`; the fact uses `on_schema_change: append_new_columns`.
-- **Environment isolation.** `generate_schema_name` writes to `staging`/`analytics` in prod, and `<DBT_DEV_SCHEMA>_staging/_analytics` elsewhere. PR CI builds into `ci_pr_<n>_*` and drops them afterwards.
-- **Quality gates.** Not-null, uniqueness on grain, accepted values, `spend >= 0`, `clicks <= impressions`, no future dates, and source freshness (warn 36h / error 72h).
-- **Currency.** Synthetic data is all USD. A `warn`-level test flags non-USD rows; real multi-currency accounts need an FX model before aggregating spend across platforms.
+![Dashboard overview](docs/images/dashboard-overview.png)
+<sub>*Placeholder: Looker Studio report built on `analytics.fct_ad_performance_daily` and the two marts. Add a screenshot at `docs/images/dashboard-overview.png`.*</sub>
+
+[Live report](https://lookerstudio.google.com/) *(replace with your shared report link)*
+
+## Data lineage
+
+![dbt lineage graph](docs/images/dbt-lineage.png)
+<sub>Lineage graph generated by `dbt docs`: three raw sources are harmonised in staging, unioned, and feed the fact table, a dimension and two marts.</sub>
+
+## Data model
+
+```
+raw_google_ads_ad_insights ─┐
+raw_tiktok_ad_insights ─────┼─▶ stg_* ─▶ int_ad_performance_unioned ─┬─▶ fct_ad_performance_daily ─┬─▶ mart_platform_comparison_weekly
+raw_pinterest_ad_insights ──┘                                         │                              └─▶ mart_campaign_leaderboard_30d
+                                                                      └─▶ dim_campaign        dim_date
+```
+
+**`fct_ad_performance_daily`**: one row per platform × ad × day.
+
+| Column | Description |
+|---|---|
+| `ad_performance_key` | Surrogate key (platform, account, ad, date) |
+| `platform`, `account_id`, `campaign_id`, `campaign_name`, `ad_group_id`, `ad_id` | Identifiers |
+| `report_date`, `currency` | Day and currency of the account |
+| `spend`, `impressions`, `clicks`, `conversions` | Base metrics in common units |
+| `ctr`, `cpc`, `cpm`, `cpa`, `conversion_rate` | Derived efficiency metrics (null-safe) |
+
+**How each platform is harmonised**
+
+| Platform | Raw quirk | Staging fix |
+|---|---|---|
+| Google Ads | `cost_micros` in millionths of a currency unit | Divide by 1,000,000 |
+| TikTok | Every metric is a string; date is a timestamp string | `SAFE_CAST` and `PARSE_DATE` on the first 10 characters |
+| Pinterest | `spend_in_micro_dollar` | Divide by 1,000,000 |
 
 ## Quick start
 
-### 1. Prerequisites
-Python 3.11+, a GCP project (the free BigQuery sandbox works), `gcloud` CLI.
+### Prerequisites
 
-### 2. Configure
+- A Google Cloud project (the BigQuery sandbox is enough to start) and the `gcloud` CLI, or Cloud Shell
+- Python 3.11+
+- A GitHub account
+
+### 1. Set up Google Cloud
+
 ```bash
-git clone <your-repo> && cd ads-elt-pipeline
+PROJECT_ID=<your-project-id> ./scripts/setup_gcp.sh
+```
+
+This enables the BigQuery API, creates a service account (`ads-elt-runner`) with **BigQuery Data Editor**,
+**BigQuery Job User** and **BigQuery Read Session User**, creates the datasets and writes `sa-key.json`.
+Copy its contents into the `GCP_SA_KEY` secret below, then delete the file. Never commit it.
+
+### 2. Run locally
+
+```bash
 python -m venv .venv && source .venv/bin/activate
 make install
-cp .env.example .env            # set GCP_PROJECT_ID
+cp .env.example .env                       # set GCP_PROJECT_ID
 gcloud auth application-default login
-# optional: create service account + datasets
-PROJECT_ID=<your-project> ./scripts/setup_gcp.sh
-```
-
-### 3. Run locally
-```bash
 set -a; source .env; set +a
+
 make ingest        # last 3 days, all sources (synthetic unless credentials are set)
 make dbt-build     # deps + run + test
-make dbt-docs      # lineage graph at localhost:8080
+make dbt-docs      # lineage docs on localhost:8080
 ```
 
-Backfill example:
+Backfill history:
+
 ```bash
 python -m ingestion.run --source all --start 2026-10-01 --end 2026-11-29
 ```
 
-### 4. Enable GitHub Actions
-Repo → Settings → Secrets and variables → Actions:
+### 3. Run in GitHub Actions
+
+Add these under **Settings → Secrets and variables → Actions**. Only the first two are needed; without API credentials the pipeline uses synthetic data.
 
 | Secret | Required | Notes |
 |---|---|---|
-| `GCP_PROJECT_ID` | yes | |
-| `GCP_SA_KEY` | yes | JSON key of the service account (BigQuery Data Editor + Job User) |
-| `TIKTOK_ACCESS_TOKEN`, `TIKTOK_ADVERTISER_ID` | no | enables the real TikTok connector |
-| `PINTEREST_ACCESS_TOKEN`, `PINTEREST_AD_ACCOUNT_ID` | no | enables the real Pinterest connector |
-| `GOOGLE_ADS_DEVELOPER_TOKEN`, `_CLIENT_ID`, `_CLIENT_SECRET`, `_REFRESH_TOKEN`, `_CUSTOMER_ID`, `_LOGIN_CUSTOMER_ID` | no | enables the real Google Ads connector |
-
-Optional repo variable: `BQ_LOCATION` (default `US`).
+| `GCP_PROJECT_ID` | Yes | Project ID, for example `ads-elt-portfolio` |
+| `GCP_SA_KEY` | Yes | Full JSON key of the service account |
+| `TIKTOK_ACCESS_TOKEN`, `TIKTOK_ADVERTISER_ID` | No | Would enable the TikTok connector (not verified against a live account) |
+| `PINTEREST_ACCESS_TOKEN`, `PINTEREST_AD_ACCOUNT_ID` | No | Would enable the Pinterest connector (not verified against a live account) |
+| `GOOGLE_ADS_*` | No | Google Ads connector settings. Needs updating before real use, because Google has changed how API access is granted (see Real API notes). |
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `pipeline.yml` | daily 03:00 UTC + manual | ingest → `dbt source freshness` → `dbt build` → docs artifacts. Manual inputs: source, mode, backfill range, full refresh. |
-| `ci.yml` | PRs / push to main | ruff + pytest, `dbt parse`, then a `dbt build` into a temporary `ci_pr_<n>` dataset that is dropped afterwards. |
-| `docs.yml` | after a successful pipeline | publishes the dbt docs site (lineage graph) to GitHub Pages. Enable Pages with source "GitHub Actions". |
+| **Daily ads ELT pipeline** (`pipeline.yml`) | Daily 03:00 UTC, manual | Ingest, then source freshness, `dbt build` (run + test) and docs artifacts. Manual inputs: source, mode, backfill range, full refresh. |
+| **CI** (`ci.yml`) | Pull requests, pushes to `main` | ruff and pytest, `dbt parse`, then a `dbt build` into a temporary `ci_pr_<n>` dataset that is dropped afterwards. |
+
+## Design decisions
+
+- **Idempotent loads.** Each run writes to a partition decorator (`table$YYYYMMDD`) with `WRITE_TRUNCATE`, so re-running a date replaces that day rather than duplicating it. Backfills use the same code path.
+- **Load jobs, not streaming inserts.** Free in the BigQuery sandbox and cheaper for batch data.
+- **Late-arriving conversions.** The daily job reloads the last 3 days, and the incremental fact re-processes a rolling `lookback_days` window (default 7) with a `MERGE` on a surrogate key.
+- **Raw stays raw.** TikTok metrics remain strings and Google cost remains in micros in `raw_ads`. Casting and unit conversion live in dbt, where they are tested and versioned.
+- **Defensive deduplication.** Staging keeps only the latest `_ingested_at` per natural key.
+- **Schema drift.** Raw loads allow new columns (`ALLOW_FIELD_ADDITION`) and the fact uses `on_schema_change: append_new_columns`.
+- **Environment isolation.** In prod, dbt writes to `staging` and `analytics`. In dev and CI, it writes to `<DBT_DEV_SCHEMA>_staging` and `<DBT_DEV_SCHEMA>_analytics`.
+- **Least privilege.** A dedicated service account with only the BigQuery roles it needs.
+- **Explicit schemas.** Raw tables use declared schemas instead of autodetect, so type changes fail loudly.
+
+## Data quality
+
+| Check | Where |
+|---|---|
+| Not null: platform, ad, campaign, report date | staging models |
+| Unique at grain: account × ad × date | staging, fact, marts |
+| Accepted values: platform in the supported list | fact |
+| Accepted values: currency is USD (warn only, a prompt to add FX conversion) | staging |
+| `spend >= 0`, `clicks <= impressions` | staging, fact |
+| No future-dated rows | singular test |
+| Source freshness: warn at 36 hours, error at 72 hours | sources |
+
+## Continuous integration
+
+Every pull request runs three jobs: lint and unit tests (ruff, pytest), a dbt compile check, and a full
+`dbt build` (models and tests) into a throwaway `ci_pr_<n>` BigQuery dataset that is dropped afterwards. The
+build job is skipped for forks, since they have no access to the secrets.
+
+![CI checks on a pull request](docs/images/ci-checks.png)
+
+## Repository layout
+
+```
+ingestion/            extractors, synthetic generator, BigQuery loader, CLI (run.py)
+dbt_project/          models (staging / intermediate / analytics), tests, macros, profiles
+scripts/              GCP bootstrap, CI dataset cleanup
+tests/                pytest unit tests (synthetic data, extractors, loader, utils)
+docs/images/          architecture, dashboard and lineage screenshots
+.github/workflows/    pipeline.yml, ci.yml, docs.yml
+```
 
 ## Real API notes
 
-Each platform's API changes between versions, so verify field names against current docs.
+The connectors are written from each platform's documentation. Field names and access rules change between
+versions, so verify them against current documentation before pointing them at a live account.
 
-- **TikTok:** `/open_api/v1.3/report/integrated/get/`, `AUCTION_AD` level. A sandbox advertiser returns limited data.
-- **Pinterest:** v5 `ads/analytics` (max 100 ad ids per call). Needs a business account and an app; access may require approval.
-- **Google Ads:** GAQL over `ad_group_ad`. Needs a developer token and OAuth; a test account returns dummy data. Install `requirements-real.txt`.
-- Switch behaviour with `--mode auto|api|synthetic` (auto = API when credentials are present).
+- **TikTok**: `report/integrated/get/` at `AUCTION_AD` level. Needs a developer app approved on the TikTok API for Business portal, which is not available in every region.
+- **Pinterest**: v5 `ads/analytics` (maximum 100 ad IDs per call). Needs a business account and an app, and access may need approval.
+- **Google Ads**: GAQL over `ad_group_ad`. Google's documentation states that developer tokens were retired in September 2026 and access levels are now managed per Google Cloud project, so this extractor's authentication needs revising. Test accounts return no real metrics. Install `requirements-real.txt`.
+- Use `--mode auto|api|synthetic` to control the data source. `auto` uses the API when credentials are present, otherwise synthetic data. Rows record which was used in `_source` (for example `tiktok:synthetic`).
 
-## Example analytics queries
+## Example queries
 
 ```sql
 -- Weekly efficiency by platform
@@ -118,26 +227,41 @@ FROM analytics.mart_platform_comparison_weekly
 WHERE is_complete_week
 ORDER BY week_start DESC, spend DESC;
 
--- Best campaigns by CPA in the last 30 days
-SELECT * FROM analytics.mart_campaign_leaderboard_30d
+-- Best campaigns by CPA over the last 30 days
+SELECT *
+FROM analytics.mart_campaign_leaderboard_30d
 ORDER BY cpa_rank_in_platform, platform;
 ```
 
-Connect Looker Studio to `analytics.fct_ad_performance_daily` and the two marts for a dashboard.
+## Cost
 
-## Repo layout
+Designed to run inside Google Cloud's free usage: load jobs are free, and the data volume is a few thousand rows
+per day. This project runs on the **BigQuery sandbox** (no billing account), where tables expire after 60 days by
+default. Because the synthetic generator is deterministic, history is rebuilt on demand with a backfill
+(**Actions → Daily ads ELT pipeline → Run workflow**, then set `backfill_start` and `backfill_end`).
 
-```
-ingestion/            extractors, synthetic generator, BigQuery loader, CLI (run.py)
-dbt_project/          models (staging / intermediate / analytics), tests, macros, profiles
-scripts/              GCP bootstrap, CI dataset cleanup
-tests/                pytest unit tests (synthetic data, extractors, loader, utils)
-.github/workflows/    pipeline.yml, ci.yml, docs.yml
-```
+## Troubleshooting
 
-## Ideas to extend
+| Symptom | Cause and fix |
+|---|---|
+| dbt errors like `UnusedConfigKey` or `Deprecated test arguments` | Newer dbt versions need `config:` under sources and `arguments:` inside tests. The models in this repo already use the new format. |
+| `Read Session User role` errors in dbt | Grant `roles/bigquery.readSessionUser` to the service account. `setup_gcp.sh` does this. |
+| `Service account ... does not exist` | `PROJECT_ID` is wrong or unset. Check with `gcloud projects list`. |
+| CI `dbt build` job shows as skipped on a push | By design: it runs only on pull requests from the same repository. |
+| Auth step fails in Actions | The `GCP_SA_KEY` secret must be the complete, unmodified JSON key. |
+| Push rejected for `.github/workflows` | Run `gh auth refresh -s workflow` and push again. |
 
-Add Meta/Snap/LinkedIn connectors (subclass `BaseExtractor`), an FX-rates seed and currency conversion model,
-dbt snapshots for campaign attributes (SCD2), Elementary or Great Expectations for anomaly detection,
-and Terraform for the GCP setup.
+## Roadmap
 
+- [ ] Validate a connector against a live account, or add a real public dataset as an additional source
+- [ ] Update the Google Ads connector for the new access model
+- [ ] Meta Ads and Snapchat connectors (subclass `BaseExtractor`)
+- [ ] FX rates seed and a currency-normalisation model
+- [ ] dbt snapshots (SCD2) for campaign attributes
+- [ ] Anomaly detection with Elementary or dbt expectations
+- [ ] Failure alerts to Slack or email
+- [ ] Terraform for datasets, IAM and the service account
+
+## License
+
+MIT. Add a `LICENSE` file if you want to publish this under that license.
