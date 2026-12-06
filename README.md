@@ -140,3 +140,4 @@ tests/                pytest unit tests (synthetic data, extractors, loader, uti
 Add Meta/Snap/LinkedIn connectors (subclass `BaseExtractor`), an FX-rates seed and currency conversion model,
 dbt snapshots for campaign attributes (SCD2), Elementary or Great Expectations for anomaly detection,
 and Terraform for the GCP setup.
+
