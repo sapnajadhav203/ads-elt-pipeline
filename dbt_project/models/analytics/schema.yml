@@ -2,7 +2,7 @@ version: 2
 
 models:
   - name: fct_ad_performance_daily
-    description: "Grain: platform x ad x day. Incremental (merge) with a rolling look-back window."
+    description: "Grain: platform x ad x day. Rebuilt in full on every run."
     data_tests:
       - dbt_utils.unique_combination_of_columns:
           arguments:

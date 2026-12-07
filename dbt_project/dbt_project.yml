@@ -8,8 +8,6 @@ macro-paths: ["macros"]
 test-paths: ["tests"]
 clean-targets: ["target", "dbt_packages"]
 
-vars:
-  lookback_days: 7        # incremental fact re-processes the last N days (late-arriving data)
 
 models:
   ads_elt:

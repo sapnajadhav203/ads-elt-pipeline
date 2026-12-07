@@ -26,12 +26,12 @@ cross-platform model that answers questions like *"which platform gives the chea
 
 **What it demonstrates**
 
-- Incremental, idempotent API ingestion with retries, pagination and lineage metadata
+- Idempotent, partition-overwrite API ingestion with retries, pagination and lineage metadata
 - A layered warehouse design: raw → staging → analytics (facts, dimensions, marts)
 - Harmonising three different API schemas (micros vs. units, string metrics, different date formats)
 - Data quality testing, source freshness checks and generated documentation
 - CI/CD for data: lint, unit tests, and dbt builds in throwaway datasets for every pull request
-- Scheduled, scripted orchestration with no servers to manage
+- Scripted orchestration on GitHub Actions with no servers to manage (manual trigger; a cron schedule is one line to enable)
 
 > **About the data.** The deployed pipeline runs on **synthetic data**. Ad platform APIs require business
 > verification and accounts with live spend, so a deterministic generator emits each platform's *native* raw
@@ -61,7 +61,7 @@ flowchart LR
     F --> M1[mart_platform_comparison_weekly]
     F --> M2[mart_campaign_leaderboard_30d]
     F & M1 & M2 --> BI[Looker Studio]
-    GH[GitHub Actions<br/>daily cron] -. orchestrates .-> E
+    GH[GitHub Actions<br/>manual trigger] -. orchestrates .-> E
     GH -. dbt build + test .-> ST
 ```
 
@@ -69,7 +69,7 @@ flowchart LR
 |---|---|---|---|
 | Raw | `raw_ads` | `raw_google_ads_ad_insights`, `raw_tiktok_ad_insights`, `raw_pinterest_ad_insights` | Data as received from each API, plus `_report_date`, `_source`, `_batch_id`, `_ingested_at`. Partitioned by day. |
 | Staging | `staging` | `stg_*` tables, `int_ad_performance_unioned` view | Rename, cast, convert units, dedupe to the latest batch, one common schema. |
-| Analytics | `analytics` | `fct_ad_performance_daily`, `dim_campaign`, `dim_date`, `mart_platform_comparison_weekly`, `mart_campaign_leaderboard_30d` | Incremental fact table, dimensions and dashboard-ready marts. |
+| Analytics | `analytics` | `fct_ad_performance_daily`, `dim_campaign`, `dim_date`, `mart_platform_comparison_weekly`, `mart_campaign_leaderboard_30d` | Fact table, dimensions and dashboard-ready marts. |
 
 ## Dashboard
 
@@ -162,17 +162,17 @@ Add these under **Settings → Secrets and variables → Actions**. Only the fir
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| **Daily ads ELT pipeline** (`pipeline.yml`) | Daily 03:00 UTC, manual | Ingest, then source freshness, `dbt build` (run + test) and docs artifacts. Manual inputs: source, mode, backfill range, full refresh. |
+| **Daily ads ELT pipeline** (`pipeline.yml`) | Manual (scheduled run disabled) | Ingest, then source freshness, `dbt build` (run + test) and docs artifacts. Manual inputs: source, mode, backfill range, full refresh. |
 | **CI** (`ci.yml`) | Pull requests, pushes to `main` | ruff and pytest, `dbt parse`, then a `dbt build` into a temporary `ci_pr_<n>` dataset that is dropped afterwards. |
 
 ## Design decisions
 
 - **Idempotent loads.** Each run writes to a partition decorator (`table$YYYYMMDD`) with `WRITE_TRUNCATE`, so re-running a date replaces that day rather than duplicating it. Backfills use the same code path.
 - **Load jobs, not streaming inserts.** Free in the BigQuery sandbox and cheaper for batch data.
-- **Late-arriving conversions.** The daily job reloads the last 3 days, and the incremental fact re-processes a rolling `lookback_days` window (default 7) with a `MERGE` on a surrogate key.
+- **Late-arriving conversions.** The ingestion job can reload the last N days (`--days 3`), and the fact table is rebuilt from staging on every run. The BigQuery sandbox blocks DML, so an incremental `MERGE` model is not possible; at this volume a full rebuild is cheap. With billing enabled and more data, I would switch the fact to an incremental model with a lookback window.
 - **Raw stays raw.** TikTok metrics remain strings and Google cost remains in micros in `raw_ads`. Casting and unit conversion live in dbt, where they are tested and versioned.
 - **Defensive deduplication.** Staging keeps only the latest `_ingested_at` per natural key.
-- **Schema drift.** Raw loads allow new columns (`ALLOW_FIELD_ADDITION`) and the fact uses `on_schema_change: append_new_columns`.
+- **Schema drift.** Raw loads allow new columns (`ALLOW_FIELD_ADDITION`).
 - **Environment isolation.** In prod, dbt writes to `staging` and `analytics`. In dev and CI, it writes to `<DBT_DEV_SCHEMA>_staging` and `<DBT_DEV_SCHEMA>_analytics`.
 - **Least privilege.** A dedicated service account with only the BigQuery roles it needs.
 - **Explicit schemas.** Raw tables use declared schemas instead of autodetect, so type changes fail loudly.
